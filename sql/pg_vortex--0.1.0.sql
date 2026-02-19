@@ -1,0 +1,3 @@
+-- pg_vortex extension SQL
+-- Registers the Vortex COPY format handler
+-- The actual hook is registered at library load time via _PG_init

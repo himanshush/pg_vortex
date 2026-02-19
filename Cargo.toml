@@ -1,0 +1,25 @@
+[package]
+name = "pg_vortex"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg17"]
+pg15 = ["pgrx/pg15"]
+pg16 = ["pgrx/pg16"]
+pg17 = ["pgrx/pg17"]
+
+[dependencies]
+pgrx = { version = "=0.16.1", default-features = false }
+thiserror = "2"
+log = "0.4"
+
+[dev-dependencies]
+pgrx-tests = "=0.16.1"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"

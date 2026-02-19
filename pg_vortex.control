@@ -1,0 +1,3 @@
+comment = 'Vortex columnar file format support for COPY'
+default_version = '0.1.0'
+relocatable = false
