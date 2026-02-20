@@ -1,0 +1,9 @@
+# Allow undefined PostgreSQL symbols when running `cargo test` on macOS.
+# PostgreSQL symbols are provided at runtime by the server process; during unit
+# testing we allow them to be unresolved so that pure-Rust tests in the
+# type_map module can be executed without a live PostgreSQL installation.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]

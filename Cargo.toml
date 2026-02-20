@@ -4,21 +4,41 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "pgrx_embed_pg_vortex"
+path = "./src/bin/pgrx_embed.rs"
 
 [features]
 default = ["pg17"]
-pg15 = ["pgrx/pg15"]
-pg16 = ["pgrx/pg16"]
-pg17 = ["pgrx/pg17"]
+pg14 = ["pgrx/pg14", "pgrx-tests/pg14"]
+pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
+pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
+pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
+pg_test = []
 
 [dependencies]
+# PostgreSQL extension framework
 pgrx = { version = "=0.16.1", default-features = false }
 thiserror = "2"
 log = "0.4"
 
+# Vortex core type system
+vortex-dtype = "0.58"
+vortex-scalar = "0.58"
+vortex-array = "0.58"
+vortex-buffer = "0.58"
+
 [dev-dependencies]
 pgrx-tests = "=0.16.1"
+
+[build-dependencies]
+cfg_aliases = "0.2"
+
+[profile.dev]
+panic = "unwind"
 
 [profile.release]
 panic = "unwind"
