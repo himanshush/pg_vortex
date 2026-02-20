@@ -25,11 +25,27 @@ pgrx = { version = "=0.16.1", default-features = false }
 thiserror = "2"
 log = "0.4"
 
-# Vortex core type system
+# Vortex core type system — all at 0.58 (vortex-scalar tops out at 0.58.0)
+vortex-error = "0.58"
 vortex-dtype = "0.58"
 vortex-scalar = "0.58"
 vortex-array = "0.58"
 vortex-buffer = "0.58"
+
+# Vortex file I/O (VortexWriteOptions, Writer, WriteOptionsSessionExt)
+vortex-file = "0.58"
+
+# Vortex session (VortexSession, WriteOptionsSessionExt, OpenOptionsSessionExt)
+vortex-session = "0.58"
+
+# Vortex I/O traits (VortexWrite, AsyncWriteAdapter)
+vortex-io = "0.58"
+
+# Async runtime for driving vortex async API from synchronous PG hooks
+tokio = { version = "1", default-features = false, features = ["rt", "fs", "io-util"] }
+
+# Async stream utilities (futures::stream::iter for building ArrayStream)
+futures = "0.3"
 
 [dev-dependencies]
 pgrx-tests = "=0.16.1"
