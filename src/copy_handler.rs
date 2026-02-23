@@ -8,6 +8,7 @@
 use pgrx::pg_sys;
 use pgrx::prelude::*;
 
+use crate::reader::VortexReader;
 use crate::writer::VortexWriter;
 
 // ---------------------------------------------------------------------------
@@ -69,10 +70,7 @@ pub unsafe extern "C-unwind" fn pg_vortex_process_utility(
 
         if unsafe { copy_stmt_has_vortex_format(copy_stmt) } {
             if unsafe { (*copy_stmt).is_from } {
-                pgrx::error!(
-                    "pg_vortex: COPY FROM vortex is not yet implemented. \
-                     Only COPY TO vortex is supported."
-                );
+                unsafe { handle_copy_from(copy_stmt) };
             } else {
                 unsafe { handle_copy_to(copy_stmt) };
             }
@@ -333,6 +331,192 @@ unsafe fn build_copy_to_query(copy_stmt: *mut pg_sys::CopyStmt) -> String {
     }
 
     pgrx::error!("pg_vortex: CopyStmt has neither query nor relation");
+}
+
+// ---------------------------------------------------------------------------
+// COPY FROM handler
+// ---------------------------------------------------------------------------
+
+/// Handle `COPY table FROM 'path' WITH (FORMAT vortex)`.
+unsafe fn handle_copy_from(copy_stmt: *mut pg_sys::CopyStmt) {
+    // --- Extract source path ---
+    let filename = unsafe { (*copy_stmt).filename };
+    if filename.is_null() {
+        pgrx::error!(
+            "pg_vortex: COPY FROM vortex requires a file path (STDIN is not supported)"
+        );
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(filename) }
+        .to_str()
+        .unwrap_or_else(|_| pgrx::error!("pg_vortex: invalid UTF-8 in COPY FROM path"));
+
+    // --- Extract relation ---
+    let relation_node = unsafe { (*copy_stmt).relation };
+    if relation_node.is_null() {
+        pgrx::error!("pg_vortex: COPY FROM vortex requires a table name");
+    }
+
+    // Resolve the relation OID from the RangeVar.
+    let relid = unsafe {
+        pg_sys::RangeVarGetRelidExtended(
+            relation_node,
+            pg_sys::RowExclusiveLock as pg_sys::LOCKMODE,
+            0, // no flags
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if relid == pg_sys::InvalidOid {
+        pgrx::error!("pg_vortex: could not find relation for COPY FROM");
+    }
+
+    pgrx::log!("pg_vortex: COPY FROM '{}' into relation OID {}", path, relid.to_u32());
+
+    // --- Open the relation with RowExclusiveLock ---
+    let rel = unsafe { pg_sys::table_open(relid, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE) };
+    if rel.is_null() {
+        pgrx::error!("pg_vortex: table_open returned NULL for OID {}", relid.to_u32());
+    }
+
+    // --- Get the tuple descriptor from the relation ---
+    let tupdesc_raw = unsafe { (*rel).rd_att };
+    if tupdesc_raw.is_null() {
+        unsafe { pg_sys::table_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE) };
+        pgrx::error!("pg_vortex: relation has NULL tuple descriptor");
+    }
+
+    // Build a pgrx PgTupleDesc (does not take ownership; raw ptr remains valid).
+    let tupdesc = unsafe { pgrx::PgTupleDesc::from_pg_unchecked(tupdesc_raw) };
+
+    // --- Create the VortexReader ---
+    let mut reader = match VortexReader::new(path, &tupdesc) {
+        Ok(r) => r,
+        Err(e) => {
+            drop(tupdesc);
+            unsafe { pg_sys::table_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE) };
+            pgrx::error!("pg_vortex: failed to open vortex file '{}': {}", path, e);
+        }
+    };
+
+    let total_rows = reader.total_rows();
+    pgrx::log!(
+        "pg_vortex: COPY FROM '{}': {} rows to insert",
+        path,
+        total_rows
+    );
+
+    // --- Create a virtual TupleTableSlot for insertion ---
+    let slot = unsafe {
+        pg_sys::MakeSingleTupleTableSlot(tupdesc_raw, &pg_sys::TTSOpsVirtual)
+    };
+    if slot.is_null() {
+        drop(tupdesc);
+        unsafe { pg_sys::table_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE) };
+        pgrx::error!("pg_vortex: MakeSingleTupleTableSlot failed");
+    }
+
+    // Determine the number of live (non-dropped) attributes.
+    let natts = unsafe { (*tupdesc_raw).natts } as usize;
+
+    // Pre-allocate values/isnull arrays.
+    let mut values: Vec<pg_sys::Datum> = vec![pg_sys::Datum::from(0usize); natts];
+    let mut isnull: Vec<bool> = vec![true; natts];
+
+    // CommandId for the insert.
+    let cid = unsafe { pg_sys::GetCurrentCommandId(true) };
+
+    let mut rows_inserted: u64 = 0;
+    let increment_interval: u64 = 1_000;
+
+    // --- Row insertion loop ---
+    loop {
+        let row = match reader.read_next_row() {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(e) => {
+                unsafe {
+                    pg_sys::ExecDropSingleTupleTableSlot(slot);
+                    pg_sys::table_close(rel, pg_sys::RowExclusiveLock as pg_sys::LOCKMODE);
+                }
+                pgrx::error!(
+                    "pg_vortex: error reading row {} from '{}': {}",
+                    rows_inserted,
+                    path,
+                    e
+                );
+            }
+        };
+
+        // Map row values into the values/isnull arrays, skipping dropped columns.
+        let mut col_idx = 0usize;
+        for att_idx in 0..natts {
+            let attr_ptr = unsafe { (*tupdesc_raw).attrs.as_ptr().add(att_idx) };
+            if unsafe { (*attr_ptr).attisdropped } {
+                isnull[att_idx] = true;
+                continue;
+            }
+            if col_idx < row.len() {
+                values[att_idx] = row[col_idx].0;
+                isnull[att_idx] = row[col_idx].1;
+                col_idx += 1;
+            } else {
+                isnull[att_idx] = true;
+            }
+        }
+
+        // Fill the virtual tuple slot.
+        unsafe {
+            // Copy values into the slot's tts_values/tts_isnull arrays.
+            let tts_values = (*slot).tts_values;
+            let tts_isnull = (*slot).tts_isnull;
+            for i in 0..natts {
+                *tts_values.add(i) = values[i];
+                *tts_isnull.add(i) = isnull[i];
+            }
+            // Mark all attributes as valid.
+            (*slot).tts_nvalid = natts as pg_sys::AttrNumber;
+            // Mark the slot as containing a virtual tuple.
+            pg_sys::ExecStoreVirtualTuple(slot);
+        }
+
+        // Insert the tuple.
+        unsafe {
+            pg_sys::simple_table_tuple_insert(rel, slot);
+        }
+
+        rows_inserted += 1;
+
+        // Periodically increment the command counter to allow visibility of inserts.
+        if rows_inserted % increment_interval == 0 {
+            unsafe { pg_sys::CommandCounterIncrement() };
+        }
+
+        if rows_inserted > 0 && rows_inserted % 1_000_000 == 0 {
+            pgrx::log!(
+                "pg_vortex: inserted {}M rows from '{}'",
+                rows_inserted / 1_000_000,
+                path
+            );
+        }
+    }
+
+    // Final command counter increment.
+    unsafe { pg_sys::CommandCounterIncrement() };
+
+    // --- Cleanup ---
+    unsafe {
+        pg_sys::ExecDropSingleTupleTableSlot(slot);
+        pg_sys::table_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+    }
+
+    drop(tupdesc);
+
+    pgrx::notice!(
+        "pg_vortex: COPY FROM '{}' inserted {} row(s)",
+        path,
+        rows_inserted
+    );
 }
 
 // ---------------------------------------------------------------------------
