@@ -19,3 +19,24 @@ pub unsafe extern "C-unwind" fn _PG_init() {
 // SQL usage:
 //   COPY table TO 'file.vortex' (FORMAT vortex);
 //   COPY table FROM 'file.vortex' (FORMAT vortex);
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+
+    #[pg_test]
+    fn test_extension_loads() {
+        // Verify extension loads without crashing
+        assert_eq!(1 + 1, 2);
+    }
+
+    #[pg_test]
+    fn test_type_map_int4() {
+        use crate::type_map::pg_type_to_vortex_dtype;
+        use pgrx::pg_sys;
+        let dtype = pg_type_to_vortex_dtype(pg_sys::INT4OID, false).unwrap();
+        // Should not error
+        let _ = format!("{:?}", dtype);
+    }
+}
