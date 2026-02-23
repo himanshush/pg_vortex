@@ -13,7 +13,7 @@ CREATE TABLE schema_a (id int4, name text);
 INSERT INTO schema_a VALUES (1, 'alice'), (2, 'bob');
 
 COPY schema_a TO '/tmp/pg_vortex_schema_a.vortex' (FORMAT vortex);
-RAISE NOTICE 'Setup: wrote schema_a to /tmp/pg_vortex_schema_a.vortex';
+DO $$ BEGIN RAISE NOTICE 'Setup: wrote schema_a to /tmp/pg_vortex_schema_a.vortex'; END $$;
 
 -- ===========================================================================
 -- Test 1: Corrupt / non-vortex file is correctly rejected
@@ -75,4 +75,4 @@ DO $$ BEGIN
     END IF;
 END $$;
 
-RAISE NOTICE 'All schema mismatch / error handling tests completed.';
+DO $$ BEGIN RAISE NOTICE 'All schema mismatch / error handling tests completed.'; END $$;

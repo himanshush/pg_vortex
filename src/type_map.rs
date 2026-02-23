@@ -76,7 +76,7 @@ pub fn pg_type_to_vortex_dtype(
         pg_sys::INTERVALOID => Ok(DType::Utf8(n)),
 
         // --- uuid: 16-byte binary ---
-        pg_sys::UUIDOID => Ok(DType::Binary(n)),
+        pg_sys::UUIDOID => Ok(DType::Utf8(n)),
 
         // --- json / jsonb: serialize to UTF-8 text ---
         pg_sys::JSONOID | pg_sys::JSONBOID => Ok(DType::Utf8(n)),
@@ -184,7 +184,20 @@ pub fn datum_to_scalar(
         }
 
         pg_sys::NUMERICOID => {
-            let val = unsafe { String::from_datum(datum, false) }.unwrap_or_default();
+            // NUMERIC has a binary internal format; serialize to text via numeric_out.
+            let cstring_datum = unsafe {
+                pgrx::direct_function_call_as_datum(
+                    pg_sys::numeric_out,
+                    &[Some(datum)],
+                )
+            };
+            let val = match cstring_datum {
+                Some(d) => unsafe {
+                    let ptr = d.value() as *const std::os::raw::c_char;
+                    std::ffi::CStr::from_ptr(ptr).to_str().unwrap_or("").to_owned()
+                },
+                None => String::new(),
+            };
             Scalar::from(val)
         }
 
@@ -216,18 +229,45 @@ pub fn datum_to_scalar(
         }
 
         pg_sys::UUIDOID => {
-            // UUID: extract as string then convert to 16 bytes
-            let val = unsafe { String::from_datum(datum, false) }.unwrap_or_default();
-            let hex: String = val.chars().filter(|c| *c != '-').collect();
-            let bytes: Vec<u8> = (0..hex.len())
-                .step_by(2)
-                .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-                .collect();
-            Scalar::from(Buffer::from(bytes))
+            // UUID datum is a pg_uuid_t (16 raw bytes), NOT a text varlena.
+            // Call uuid_out via direct_function_call to get a cstring representation.
+            let cstring_datum = unsafe {
+                pgrx::direct_function_call_as_datum(
+                    pg_sys::uuid_out,
+                    &[Some(datum)],
+                )
+            };
+            let val = match cstring_datum {
+                Some(d) => unsafe {
+                    let ptr = d.value() as *const std::os::raw::c_char;
+                    std::ffi::CStr::from_ptr(ptr).to_str().unwrap_or("").to_owned()
+                },
+                None => String::new(),
+            };
+            Scalar::from(val)
         }
 
-        pg_sys::JSONOID | pg_sys::JSONBOID => {
+        pg_sys::JSONOID => {
+            // JSON is a text varlena — use String::from_datum directly.
             let val = unsafe { String::from_datum(datum, false) }.unwrap_or_default();
+            Scalar::from(val)
+        }
+
+        pg_sys::JSONBOID => {
+            // JSONB has a binary internal format; serialize to text via jsonb_out.
+            let cstring_datum = unsafe {
+                pgrx::direct_function_call_as_datum(
+                    pg_sys::jsonb_out,
+                    &[Some(datum)],
+                )
+            };
+            let val = match cstring_datum {
+                Some(d) => unsafe {
+                    let ptr = d.value() as *const std::os::raw::c_char;
+                    std::ffi::CStr::from_ptr(ptr).to_str().unwrap_or("").to_owned()
+                },
+                None => String::new(),
+            };
             Scalar::from(val)
         }
 
@@ -441,7 +481,8 @@ mod tests {
     #[test]
     fn test_uuid() {
         let dtype = pg_type_to_vortex_dtype(oid(UUIDOID_VAL), true).unwrap();
-        assert_eq!(dtype, DType::Binary(Nullability::Nullable));
+        // UUID is serialized as canonical UTF-8 string (uuid_out), not raw binary.
+        assert_eq!(dtype, DType::Utf8(Nullability::Nullable));
     }
 
     #[test]

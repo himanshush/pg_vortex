@@ -467,6 +467,16 @@ unsafe fn handle_copy_from(copy_stmt: *mut pg_sys::CopyStmt) {
 
         // Fill the virtual tuple slot.
         unsafe {
+            // Clear previous tuple before storing new one — ExecStoreVirtualTuple
+            // requires TTS_EMPTY(slot). ExecClearTuple is an inline C function so
+            // we call the slot ops clear function directly, which is equivalent.
+            if let Some(clear_fn) = (*(*slot).tts_ops).clear {
+                clear_fn(slot);
+            } else {
+                // Fallback: set TTS_FLAG_EMPTY directly (safe for virtual slots)
+                (*slot).tts_flags |= pg_sys::TTS_FLAG_EMPTY as u16;
+                (*slot).tts_nvalid = 0;
+            }
             // Copy values into the slot's tts_values/tts_isnull arrays.
             let tts_values = (*slot).tts_values;
             let tts_isnull = (*slot).tts_isnull;

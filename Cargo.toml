@@ -39,7 +39,7 @@ vortex-file = "0.58"
 vortex-session = "0.58"
 
 # Vortex I/O traits (VortexWrite, AsyncWriteAdapter)
-vortex-io = "0.58"
+vortex-io = { version = "0.58", features = ["tokio"] }
 
 # Async runtime for driving vortex async API from synchronous PG hooks
 tokio = { version = "1", default-features = false, features = ["rt", "fs", "io-util"] }

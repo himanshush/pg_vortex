@@ -16,6 +16,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_dtype::DType;
 use vortex_file::{OpenOptionsSessionExt, register_default_encodings};
+use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 
 use crate::error::PgVortexError;
@@ -218,7 +219,7 @@ impl VortexReader {
 // ---------------------------------------------------------------------------
 
 async fn open_and_collect_chunks(path: &str) -> Result<Vec<ArrayRef>, PgVortexError> {
-    let mut session = VortexSession::empty();
+    let mut session = VortexSession::empty().with_tokio();
     register_default_encodings(&mut session);
 
     let vortex_file = session
@@ -313,7 +314,8 @@ fn scalar_to_datum(
             let val: f32 = prim
                 .typed_value::<f32>()
                 .ok_or_else(|| PgVortexError::VortexError("f32 scalar is null".into()))?;
-            // f32 stored as bit-pattern in a 32-bit datum.
+            // float4 is pass-by-value in PostgreSQL: the 32-bit float bit pattern
+            // is stored directly in the Datum (zero-extended to 64 bits).
             Ok((pg_sys::Datum::from(val.to_bits() as usize), false))
         }
 
@@ -323,10 +325,9 @@ fn scalar_to_datum(
             let val: f64 = prim
                 .typed_value::<f64>()
                 .ok_or_else(|| PgVortexError::VortexError("f64 scalar is null".into()))?;
-            // f64 is pass-by-reference on all architectures in PostgreSQL.
-            // We need to palloc 8 bytes and store the bits there.
-            let datum = unsafe { palloc_f64(val) };
-            Ok((datum, false))
+            // On 64-bit platforms where FLOAT8PASSBYVAL=true (including aarch64),
+            // float8 is pass-by-value: store the bit pattern directly in the Datum.
+            Ok((pg_sys::Datum::from(val.to_bits() as usize), false))
         }
 
         // --- OID (u32) ---
@@ -360,14 +361,25 @@ fn scalar_to_datum(
             Ok((datum, false))
         }
 
-        // --- bytea / uuid (binary) ---
-        pg_sys::BYTEAOID | pg_sys::UUIDOID => {
+        // --- bytea (binary) ---
+        pg_sys::BYTEAOID => {
             let bin = scalar.as_binary();
             let buf = bin
                 .value()
                 .ok_or_else(|| PgVortexError::VortexError("binary scalar is null".into()))?;
             let bytes: &[u8] = buf.as_ref();
             let datum = unsafe { palloc_bytea(bytes) };
+            Ok((datum, false))
+        }
+
+        // --- uuid (stored as canonical UUID string, parsed back via uuid_in) ---
+        pg_sys::UUIDOID => {
+            let utf8 = scalar.as_utf8();
+            let buf_str = utf8
+                .value()
+                .ok_or_else(|| PgVortexError::VortexError("uuid scalar is null".into()))?;
+            let s: &str = buf_str.as_ref();
+            let datum = unsafe { text_to_uuid_datum(s)? };
             Ok((datum, false))
         }
 
@@ -438,16 +450,11 @@ fn scalar_to_datum(
 /// # Safety
 /// Must be called from within a valid PostgreSQL memory context.
 unsafe fn palloc_text(bytes: &[u8]) -> pg_sys::Datum {
-    // varlena layout: 4-byte header (VARHDRSZ) followed by data bytes.
-    let total_len = pg_sys::VARHDRSZ + bytes.len();
-    let ptr = unsafe { pg_sys::palloc(total_len) as *mut pg_sys::varlena };
-    unsafe {
-        // Use pgrx's set_varsize_4b which correctly encodes the length header.
-        pgrx::set_varsize_4b(ptr, total_len as i32);
-        // Copy data after the header using vardata_any to get the data pointer.
-        let data_ptr = pgrx::vardata_any(ptr) as *mut u8;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr, bytes.len());
-    }
+    // Use PostgreSQL's own cstring_to_text_with_len — it correctly allocates
+    // and initialises the varlena header in the current memory context.
+    let ptr = unsafe {
+        pg_sys::cstring_to_text_with_len(bytes.as_ptr() as *const i8, bytes.len() as i32)
+    };
     pg_sys::Datum::from(ptr as usize)
 }
 
@@ -527,4 +534,18 @@ unsafe fn text_to_jsonb_datum(s: &str) -> Result<pg_sys::Datum, PgVortexError> {
         )
     };
     datum.ok_or_else(|| PgVortexError::VortexError(format!("jsonb_in returned NULL for '{}'", s)))
+}
+
+/// Parse a UUID canonical string (e.g. "550e8400-e29b-41d4-a716-446655440000") back to a UUID datum.
+unsafe fn text_to_uuid_datum(s: &str) -> Result<pg_sys::Datum, PgVortexError> {
+    let cstr = std::ffi::CString::new(s)
+        .map_err(|_| PgVortexError::VortexError("NUL byte in uuid string".into()))?;
+    // uuid_in(cstring) → uuid
+    let datum = unsafe {
+        pgrx::direct_function_call_as_datum(
+            pg_sys::uuid_in,
+            &[Some(pg_sys::Datum::from(cstr.as_ptr() as usize))],
+        )
+    };
+    datum.ok_or_else(|| PgVortexError::VortexError(format!("uuid_in returned NULL for '{}'", s)))
 }

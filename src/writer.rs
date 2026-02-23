@@ -17,6 +17,7 @@ use vortex_array::validity::Validity;
 use vortex_dtype::{DType, FieldNames};
 use vortex_error::VortexResult;
 use vortex_file::{WriteOptionsSessionExt, register_default_encodings};
+use vortex_io::session::RuntimeSessionExt;
 use vortex_scalar::Scalar;
 use vortex_session::VortexSession;
 
@@ -74,6 +75,13 @@ impl ColumnBuffer {
         let mut builder = builder_with_capacity(&self.dtype, capacity);
 
         for scalar in self.scalars.drain(..) {
+            let scalar = if scalar.dtype() != &self.dtype {
+                scalar.cast(&self.dtype).map_err(|e| {
+                    PgVortexError::VortexError(format!("scalar cast to column dtype: {e}"))
+                })?
+            } else {
+                scalar
+            };
             builder.append_scalar(&scalar).map_err(|e| {
                 PgVortexError::VortexError(format!("builder append_scalar: {e}"))
             })?;
@@ -370,8 +378,8 @@ async fn write_chunks_to_file(
     let inner_stream = stream::iter(results);
     let array_stream = ArrayStreamAdapter::new(dtype, inner_stream);
 
-    // Create a VortexSession with all built-in encodings registered.
-    let mut session = VortexSession::empty();
+    // Create a VortexSession with all built-in encodings and the tokio runtime handle.
+    let mut session = VortexSession::empty().with_tokio();
     register_default_encodings(&mut session);
 
     // Box the stream to make type inference unambiguous.

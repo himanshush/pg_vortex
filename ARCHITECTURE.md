@@ -98,11 +98,21 @@ pub unsafe extern "C-unwind" fn vortex_process_utility(
 }
 
 // Called once when the shared library is loaded.
+// <!-- reviewed: _PG_init must NOT be unsafe; must use extern "C-unwind"; must check shared_preload_libraries -->
 #[pg_guard]
 #[no_mangle]
-pub unsafe extern "C" fn _PG_init() {
-    PREV_PROCESS_UTILITY_HOOK = pg_sys::ProcessUtility_hook;
-    pg_sys::ProcessUtility_hook = Some(vortex_process_utility);
+pub extern "C-unwind" fn _PG_init() {
+    // Guard: this extension installs a ProcessUtility_hook and must be loaded
+    // via shared_preload_libraries. Loading it at runtime via LOAD works only
+    // for the current session and is not recommended for production.
+    if !unsafe { pgrx::pg_sys::process_shared_preload_libraries_in_progress } {
+        panic!("pg_vortex must be loaded via shared_preload_libraries. \
+                Add 'pg_vortex' to shared_preload_libraries in postgresql.conf and restart.");
+    }
+    unsafe {
+        PREV_PROCESS_UTILITY_HOOK = pg_sys::ProcessUtility_hook;
+        pg_sys::ProcessUtility_hook = Some(vortex_process_utility);
+    }
 }
 ```
 
@@ -346,14 +356,15 @@ let unix_us = pg_ts_us + PG_EPOCH_OFFSET_US;
 
 ### Session and Write Options
 
-The Vortex write API is async-first. The top-level entry point is a `Session` object which holds registered encodings:
+<!-- reviewed: Session type renamed to VortexSession; lives in vortex-session crate; re-exported as vortex::session::VortexSession -->
+The Vortex write API is async-first. The top-level entry point is a `VortexSession` object which holds registered encodings:
 
 ```rust
-use vortex::Session;
-use vortex_file::VortexWriteOptions;
+use vortex::session::VortexSession;
+use vortex_file::{VortexWriteOptions, WriteOptionsSessionExt};
 
 // The default session registers all built-in encodings.
-let session = Session::default();
+let session = VortexSession::default();
 
 // Configure write options (compression, layout strategy).
 // Using defaults is fine for the first implementation.
@@ -366,15 +377,17 @@ let write_options: VortexWriteOptions = session.write_options();
 use tokio::fs::File as TokioFile;
 use vortex::ArrayRef;
 
+// <!-- reviewed: write() returns VortexResult<WriteSummary>, not VortexResult<()> -->
 async fn write_vortex_file(
+    session: &VortexSession,
     path: &std::path::Path,
-    array_stream: impl vortex::ArrayStream,
-) -> vortex::VortexResult<()> {
+    array_stream: impl vortex::array::ArrayStream + Send + 'static,
+) -> vortex::error::VortexResult<()> {
     let mut file = TokioFile::create(path).await?;
     session
         .write_options()
         .write(&mut file, array_stream)
-        .await?;
+        .await?;  // returns WriteSummary; discard or use for row-count reporting
     Ok(())
 }
 ```
@@ -481,26 +494,25 @@ chunked.rechunk(128 * 1024 * 1024, 122_880)?;
 
 ### Blocking Wrapper for Synchronous PostgreSQL Context
 
+<!-- reviewed: pg_parquet uses LazyLock<Runtime> (simpler, std::sync::LazyLock stable since Rust 1.80), not OnceLock. -->
 PostgreSQL extension hooks are synchronous. Vortex's write API is async. Bridge using a dedicated Tokio runtime:
 
 ```rust
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use tokio::runtime::Runtime;
 
-static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
-
-fn tokio_runtime() -> &'static Runtime {
-    TOKIO_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("Failed to build Tokio runtime")
-    })
-}
+// LazyLock is preferred over OnceLock — it's simpler and matches pg_parquet's pattern.
+// Created lazily on first use (after fork), so safe in PostgreSQL's forking model.
+pub(crate) static PG_BACKEND_TOKIO_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("failed to create tokio runtime: {e}"))
+});
 
 // Call async code from sync context:
 fn write_chunk_sync(/* ... */) {
-    tokio_runtime().block_on(async {
+    PG_BACKEND_TOKIO_RUNTIME.block_on(async {
         // ... async vortex write calls
     });
 }
@@ -514,13 +526,14 @@ fn write_chunk_sync(/* ... */) {
 
 ### Opening a File
 
+<!-- reviewed: Session renamed to VortexSession; OpenOptionsSessionExt trait must be imported -->
 ```rust
-use vortex::Session;
-use vortex_file::VortexOpenOptions;
+use vortex::session::VortexSession;
+use vortex_file::OpenOptionsSessionExt;
 
-let session = Session::default();
+let session = VortexSession::default();
 
-// open_path resolves the file footer synchronously (or async).
+// open_path resolves the file footer (async).
 let vortex_file = tokio_runtime().block_on(async {
     session
         .open_options()
@@ -555,16 +568,19 @@ let file_stats = vortex_file.file_stats(); // Option<&Arc<[StatsSet]>>
 
 ### Iterating Chunks
 
+<!-- reviewed: into_stream() is internal; public API is into_array_stream(). with_projection takes Expression not Vec<usize>. -->
 ```rust
 use vortex_scan::ScanBuilder;
 
 let scan = vortex_file.scan()?;
 
 // Optional: projection pushdown — only read needed columns.
-// scan = scan.with_projection(projection);
+// Use the Expression API: scan = scan.with_projection(select(["col1", "col2"], root()));
+// import: use vortex::array::expr::{select, root};
 
 // Collect chunks as an async stream:
-let mut stream = scan.into_stream(); // returns impl Stream<Item=VortexResult<ArrayRef>>
+// into_array_stream() is the public method; into_stream() is lower-level.
+let stream = scan.into_array_stream()?; // returns VortexResult<impl ArrayStream + Send>
 
 tokio_runtime().block_on(async {
     use futures::StreamExt;
@@ -578,11 +594,13 @@ tokio_runtime().block_on(async {
 
 ### Converting a Chunk Back to Individual Scalars (COPY FROM)
 
+<!-- reviewed: scalar_at is a method on the Array trait (array.scalar_at(idx)?), NOT vortex_array::compute::scalar_at free function.
+               StructArray::field(idx) does NOT exist; use struct_array.fields()[col_idx].clone() for index-based access. -->
 Each chunk is a `StructArray`. Iterate rows:
 
 ```rust
 use vortex_array::arrays::StructArray;
-use vortex_array::compute::scalar_at;
+use vortex_array::Array; // brings scalar_at() into scope as a trait method
 
 let struct_array = StructArray::try_from(chunk)?;
 let nrows = struct_array.len();
@@ -590,8 +608,10 @@ let nrows = struct_array.len();
 for row in 0..nrows {
     // For each column, extract a Scalar then convert to Datum.
     for col_idx in 0..ncols {
-        let field_array: ArrayRef = struct_array.field(col_idx)?;
-        let scalar = scalar_at(&field_array, row)?;
+        // CORRECT: index fields via .fields() slice, not .field(idx)
+        let field_array: &ArrayRef = &struct_array.fields()[col_idx];
+        // CORRECT: scalar_at is a method on the Array trait, not a free fn in compute
+        let scalar = field_array.scalar_at(row)?;
         let datum: (pg_sys::Datum, bool) = vortex_scalar_to_datum(&scalar, typoid);
         values[col_idx] = datum.0;
         isnull[col_idx] = datum.1;
@@ -604,15 +624,21 @@ for row in 0..nrows {
 }
 ```
 
-`scalar_at` is in `vortex_array::compute` and works on any encoding without decompressing the entire array.
+<!-- reviewed: scalar_at is a method on the Array trait, NOT in vortex_array::compute. It works on any encoding. -->
+`scalar_at` is a method on the `Array` trait (`array.scalar_at(index)?`) and works on any encoding without decompressing the entire array. For bulk reads, `into_canonical()` to get an uncompressed `Canonical` form is faster than calling `scalar_at` per element.
 
 ### Projection Pushdown
 
+<!-- reviewed: with_projection() takes Expression, not Vec<usize>. Use select()/root() from vortex::array::expr. -->
 Read only the columns actually present in the target table's column list (for `COPY table(col1, col2) FROM ...`):
 
 ```rust
-let projection: Vec<usize> = needed_column_indices;
-let scan = vortex_file.scan()?.with_projection(projection);
+// with_projection takes an Expression (not Vec<usize>).
+// Use the select() expression builder:
+use vortex::array::expr::{select, root};
+
+let col_names: Vec<&str> = needed_columns.iter().map(|s| s.as_str()).collect();
+let scan = vortex_file.scan()?.with_projection(select(col_names, root()));
 ```
 
 Vortex's layout system ensures only projected column segments are fetched from the object store.
@@ -669,21 +695,22 @@ For Azure: `MicrosoftAzureBuilder::from_env()` reads `AZURE_STORAGE_ACCOUNT` + `
 
 ### Bridging object_store Async I/O with PostgreSQL Synchronous Hooks
 
+<!-- reviewed: pg_parquet uses LazyLock<Runtime>, not OnceLock. Updated to match. -->
 PostgreSQL's COPY hooks are called from synchronous C code. The object_store API is fully async. Strategy (identical to pg_parquet):
 
 ```rust
-// Create a single-threaded Tokio runtime at extension load time (in _PG_init).
-// Reuse it for all async operations during the lifetime of the backend process.
-static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
+// Use LazyLock (stable since Rust 1.80, simpler than OnceLock).
+// LazyLock initialises on first access (after fork), avoiding the fork-safety issue.
+use std::sync::LazyLock;
+pub(crate) static PG_BACKEND_TOKIO_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("failed to create tokio runtime: {e}"))
+});
 
 fn rt() -> &'static Runtime {
-    TOKIO_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap()
-    })
+    &PG_BACKEND_TOKIO_RUNTIME
 }
 ```
 
@@ -754,7 +781,7 @@ pg_vortex/
 | `copy_from.rs` | Opens Vortex file, reads chunks, converts Scalars to Datums, inserts via heap API |
 | `type_map.rs` | Bidirectional OID ↔ DType table; `datum_to_scalar()` and `scalar_to_datum()` converters |
 | `schema.rs` | Converts `PgTupleDesc` to Vortex `StructDType`; validates file schema against table schema |
-| `object_store.rs` | Parses storage URLs; builds `Arc<dyn ObjectStore>`; owns the `OnceLock<Runtime>` |
+| `object_store.rs` | Parses storage URLs; builds `Arc<dyn ObjectStore>`; owns the `LazyLock<Runtime>` |
 | `writer.rs` | Wraps `VortexWriteOptions`; manages chunk accumulation, flush, finalize |
 | `reader.rs` | Wraps `VortexOpenOptions`; provides sync iterator over async chunk stream |
 | `error.rs` | `VortexError` → `pgrx::ereport!()` bridge; maps `VortexResult<T>` to `pg_return_null!()` |
@@ -765,6 +792,7 @@ pg_vortex/
 
 ### Cargo.toml (complete dependencies section)
 
+<!-- reviewed: multiple dependency fixes applied — see ARCHITECTURE_REVIEW.md Section 8 for full details -->
 ```toml
 [package]
 name = "pg_vortex"
@@ -772,14 +800,20 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "pgrx_embed_pg_vortex"
+path = "./src/bin/pgrx_embed.rs"
 
 [features]
 default = ["pg17"]
-pg14 = ["pgrx/pg14"]
-pg15 = ["pgrx/pg15"]
-pg16 = ["pgrx/pg16"]
-pg17 = ["pgrx/pg17"]
+pg14 = ["pgrx/pg14", "pgrx-tests/pg14"]
+pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
+pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
+pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
+pg_test = []
 
 [dependencies]
 # ── PostgreSQL extension framework ───────────────────────────────────────────
@@ -789,45 +823,57 @@ pg17 = ["pgrx/pg17"]
 pgrx = "=0.16.1"
 
 # ── Vortex core ──────────────────────────────────────────────────────────────
-# Use crates.io releases. At time of writing the vortex ecosystem is at ~0.58.
-# Pin to a minor version to get patch fixes but avoid breaking API changes.
-# The vortex crate re-exports vortex-array, vortex-dtype, vortex-io.
-vortex = "0.58"
+# <!-- reviewed: vortex ecosystem latest is 0.59.4 (not 0.58). Updated to "0.59". -->
+# The vortex crate re-exports vortex-array, vortex-dtype, vortex-io, vortex-file (feature-gated),
+# vortex-scan, vortex-session. Prefer using vortex sub-paths for clarity.
+vortex = "0.59"
 
-# File I/O (Writer + Reader API).
-vortex-file = "0.58"
+# File I/O (Writer + Reader API). Provides VortexWriteOptions, VortexOpenOptions,
+# VortexFile, Writer, BlockingWrite, WriteOptionsSessionExt, OpenOptionsSessionExt.
+vortex-file = "0.59"
 
 # Array builders for constructing arrays from scalar values.
-vortex-array = "0.58"
+vortex-array = "0.59"
 
-# DType definitions (DType, PType, Nullability, StructDType, etc.)
-vortex-dtype = "0.58"
+# DType definitions (DType, PType, Nullability, StructDType, FieldNames, etc.)
+vortex-dtype = "0.59"
 
-# Scan builder for projection/filter pushdown during read.
-vortex-scan = "0.58"
+# Scan builder for projection/filter pushdown during read. Provides ScanBuilder.
+vortex-scan = "0.59"
 
-# DateTime extension dtypes (vortex.date, vortex.datetime.timestamp, etc.)
-vortex-datetime-dtype = "0.58"
+# Session type (VortexSession). Required; not re-exported directly from vortex crate.
+vortex-session = "0.59"
+
+# <!-- reviewed: vortex-datetime-dtype was ABANDONED at 0.25.2 and does NOT exist at 0.59. -->
+# <!-- reviewed: REPLACED with vortex-datetime-parts which is the current temporal encoding crate. -->
+# Temporal array encoding (date, timestamp, time parts).
+vortex-datetime-parts = "0.59"
 
 # ── Object store ─────────────────────────────────────────────────────────────
-# Match pg_parquet's exact version to avoid duplicate dependency issues.
-# object_store = "0.12" would pull any 0.12.x; pin minor for reproducibility.
-object_store = { version = "=0.12.2", features = ["aws", "azure", "gcp", "http", "fs"] }
+# <!-- reviewed: =0.12.2 conflicts with vortex-file's ^0.12.4 requirement. FIXED to =0.12.5. -->
+# =0.12.5 satisfies: (a) vortex-file's ^0.12.4 constraint, (b) pg_parquet's 0.12.x minor series.
+# Do NOT use 0.13.x — it contains breaking API changes vs 0.12.x.
+object_store = { version = "=0.12.5", default-features = false, features = ["aws", "azure", "gcp", "http", "fs"] }
 
 # AWS credential loading from environment / ~/.aws / IMDSv2.
-aws-config = { version = "1", features = ["rustls", "rt-tokio"] }
+aws-config = { version = "1", default-features = false, features = ["rustls", "rt-tokio"] }
 
 # ── Async runtime ────────────────────────────────────────────────────────────
 # Required to drive async object_store and vortex-file APIs from sync PG hooks.
-tokio = { version = "1", features = ["rt", "io-util", "time", "macros"], default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "io-util", "time", "macros"] }
 futures = "0.3"
 
 # ── Utilities ────────────────────────────────────────────────────────────────
 url = "2"
 tempfile = "3"    # For temp-file-then-upload strategy for S3 writes
 
+[dev-dependencies]
+pgrx-tests = "=0.16.1"
+
+# <!-- reviewed: pgrx-macros is NOT needed as a [build-dependencies] entry. -->
+# <!-- reviewed: pg_parquet uses cfg_aliases for conditional compilation in build.rs. -->
 [build-dependencies]
-pgrx-macros = "=0.16.1"
+cfg_aliases = "0.2"
 
 [profile.dev]
 panic = "unwind"   # Required by pgrx
@@ -841,14 +887,16 @@ codegen-units = 1
 
 ### Dependency Justifications
 
+<!-- reviewed: dependency table updated to reflect verified versions and corrected crate names -->
 | Crate | Version | Why |
 |---|---|---|
-| `pgrx` | `=0.16.1` | Exact pin required — pgrx generates C bindings at build time; even patch versions can change ABI. This is the version pg_parquet uses and is known-good against PG 14-17. |
-| `vortex` (+ sub-crates) | `0.58` | Latest stable at time of writing. Vortex guarantees backward-compatible file reads from 0.36.0 onwards, but the Rust API is still pre-1.0 and may change. Use minor pinning (`"0.58"`). |
-| `vortex-file` | `0.58` | Provides `VortexWriteOptions`, `VortexOpenOptions`, `VortexFile`, `Writer`, `BlockingWriter`. |
-| `vortex-scan` | `0.58` | Provides `ScanBuilder` for projection/filter pushdown, column iteration. |
-| `vortex-datetime-dtype` | `0.58` | Required for correct temporal extension DTypes (date, timestamp). |
-| `object_store` | `=0.12.2` | Exact pin to match pg_parquet; prevents duplicate crate versions if both extensions are loaded. Features: `aws` (S3), `azure` (Blob), `gcp` (GCS), `http` (presigned URLs), `fs` (local paths). |
+| `pgrx` | `=0.16.1` | Exact pin required — pgrx generates C bindings at build time; even patch versions can change ABI. This is the version pg_parquet uses and is known-good against PG 14-17. Latest is 0.17.0 (adds pg18, requires edition=2024). |
+| `vortex` (+ sub-crates) | `0.59` | Latest stable as of 2026-02. Vortex guarantees backward-compatible file reads from 0.36.0 onwards, but the Rust API is still pre-1.0. All vortex sub-crates release together from the same monorepo. |
+| `vortex-file` | `0.59` | Provides `VortexWriteOptions`, `VortexOpenOptions`, `VortexFile`, `Writer`, `BlockingWrite`, `WriteOptionsSessionExt`, `OpenOptionsSessionExt`. |
+| `vortex-scan` | `0.59` | Provides `ScanBuilder` for projection/filter pushdown, column iteration. `into_array_stream()` is the primary public stream method. |
+| `vortex-session` | `0.59` | Provides `VortexSession` type (the new name for the former `Session`). Required by vortex-file's session extension traits. |
+| `vortex-datetime-parts` | `0.59` | **REPLACES the defunct `vortex-datetime-dtype` crate** (abandoned at 0.25.2). Required for correct temporal array encoding (date, timestamp parts). |
+| `object_store` | `=0.12.5` | Pin to 0.12.5 (NOT 0.12.2): satisfies vortex-file's `^0.12.4` requirement AND maintains pg_parquet 0.12.x minor-series alignment. 0.13.x has breaking API changes. Features: `aws`, `azure`, `gcp`, `http`, `fs`. |
 | `aws-config` | `1` | Standard AWS SDK credential chain (env, file, IMDSv2). |
 | `tokio` | `1` | async runtime; `current_thread` builder only — no multi-threaded spawning inside PG process. |
 
@@ -899,7 +947,8 @@ codegen-units = 1
 
 ### 9.5 Tokio Runtime in PostgreSQL Process
 
-- PostgreSQL uses `fork()` to create worker processes. A Tokio runtime spawned before `fork()` becomes unusable in the child (threads are not forked on Linux). Always create the Tokio runtime lazily using `OnceLock` so it is created after forking.
+<!-- reviewed: OnceLock replaced by LazyLock throughout; LazyLock is lazy by design and handles fork safety correctly -->
+- PostgreSQL uses `fork()` to create worker processes. A Tokio runtime spawned before `fork()` becomes unusable in the child (threads are not forked on Linux). Always create the Tokio runtime lazily using `LazyLock` (preferred, matches pg_parquet) so it is created after forking, not in `_PG_init`.
 - Do not use `tokio::task::spawn_blocking` — PostgreSQL signal handlers (SIGTERM, SIGINT) expect the main thread to be interruptible at signal-safe points. Blocking the main thread in `block_on` is acceptable; parking background threads is not.
 
 ---
@@ -939,13 +988,14 @@ The goal for week 1 is: `cargo pgrx build` succeeds, and `COPY (SELECT 42::int4,
    ```
 
 4. **Write minimal `src/lib.rs`**:
+   <!-- reviewed: _PG_init: use extern "C-unwind" not "C"; remove unsafe from declaration -->
    ```rust
    use pgrx::prelude::*;
    pgrx::pg_module_magic!();
 
    #[pg_guard]
    #[no_mangle]
-   pub unsafe extern "C" fn _PG_init() {
+   pub extern "C-unwind" fn _PG_init() {
        // Hook registration goes here in Day 2.
    }
    ```
@@ -1009,11 +1059,15 @@ The goal for week 1 is: `cargo pgrx build` succeeds, and `COPY (SELECT 42::int4,
    ```
 
 2. **Wire into `_PG_init` in `lib.rs`**:
+   <!-- reviewed: _PG_init must be extern "C-unwind" (not "C"), must NOT be unsafe, should check shared_preload_libraries -->
    ```rust
    #[pg_guard]
    #[no_mangle]
-   pub unsafe extern "C" fn _PG_init() {
-       copy_handler::install_hook();
+   pub extern "C-unwind" fn _PG_init() {
+       if !unsafe { pgrx::pg_sys::process_shared_preload_libraries_in_progress } {
+           panic!("pg_vortex must be loaded via shared_preload_libraries.");
+       }
+       unsafe { copy_handler::install_hook(); }
    }
    ```
 
@@ -1064,10 +1118,14 @@ The goal for week 1 is: `cargo pgrx build` succeeds, and `COPY (SELECT 42::int4,
    ```
 
 5. **Verify the file is readable** (optional Rust test):
+   <!-- reviewed: Session::default() -> VortexSession::default(); OpenOptionsSessionExt must be imported -->
    ```rust
+   use vortex::session::VortexSession;
+   use vortex_file::OpenOptionsSessionExt;
+
    #[tokio::test]
    async fn test_read_back() {
-       let session = vortex::Session::default();
+       let session = VortexSession::default();
        let file = session.open_options().open_path("/tmp/test.vortex").await.unwrap();
        assert_eq!(file.row_count(), 1);
    }
@@ -1079,7 +1137,8 @@ The goal for week 1 is: `cargo pgrx build` succeeds, and `COPY (SELECT 42::int4,
 2. **Add GUC** `pg_vortex.enable_copy_hooks` (boolean, default on) — check in the hook before intercepting.
 3. **Add integration tests** in `tests/integration/` using `cargo pgrx test`.
 4. **Error handling**: replace all `unwrap()` / `panic!()` calls with proper `pgrx::ereport!()` or `VortexResult` propagation.
-5. **CI matrix**: GitHub Actions with `cargo pgrx test --pg-version 14`, `15`, `16`, `17`.
+<!-- reviewed: cargo pgrx test syntax uses feature flag names, not --pg-version -->
+5. **CI matrix**: GitHub Actions with `cargo pgrx test pg14`, `cargo pgrx test pg15`, `cargo pgrx test pg16`, `cargo pgrx test pg17`. (Note: the flag is the feature name `pg14` etc., not `--pg-version 14`.)
 
 ### Gotchas for Week 1
 

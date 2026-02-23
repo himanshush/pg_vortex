@@ -1,1 +1,18 @@
+# Rust / Cargo
 /target/
+Cargo.lock
+
+# pgrx build artifacts
+.pgrx/
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Test output files
+/tmp/*.vortex
