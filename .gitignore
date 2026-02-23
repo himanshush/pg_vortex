@@ -16,3 +16,4 @@ Cargo.lock
 
 # Test output files
 /tmp/*.vortex
+.github/
